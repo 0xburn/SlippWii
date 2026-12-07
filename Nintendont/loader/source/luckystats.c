@@ -49,16 +49,83 @@ static const char *const dev_name[2] = { "sd", "usb" };
  * All the waiting is in the poll: in slices, so Skip works, and given up after LINK_WAIT_MS with nothing
  * (as upd_plat_send did). A blocking send waits for room for all of its bytes, with no limit: one that
  * outgrew the room the poll found could hang on a dropped connection until TCP gave up, minutes later.
- * So a send is at most LINK_SEND bytes, the room a socket has when its poll says it is writable (BSD's
- * send low-water mark), and it goes at once. */
+ * So a send is capped at the socket's confirmed send low-water mark (at least LINK_SEND, up to
+ * LINK_SEND_MAX when IOS accepts a larger SO_SNDLOWAT), and it goes at once. */
 #define LINK_SEND 2048
+#define LINK_SEND_MAX 8192
+#define LINK_SNDBUF_HI 65536
+#define LINK_SNDBUF_LO 32768
+#define LINK_CONNECT_MS 10000
 #define LINK_WAIT_MS 20000
 #define LINK_SLICE_MS 100
+#define PAD_POLL_MS 50
+#define IOS_TCP_NODELAY 0x2001	/* IOS /dev/net/ip/top TCP_NODELAY (kernel/net.h; libogc's 0x01 differs) */
+
+static int link_send = LINK_SEND;
+
+int ls_plat_connect(const char *host, uint16_t port)
+{
+	struct sockaddr_in sa;
+	struct in_addr address;
+	s64 t = gettime();
+	s32 s, res, flags;
+	int buf = LINK_SNDBUF_HI, lowat = LINK_SEND_MAX, one = 1, sb;
+
+	if (!inet_aton(host, &address)) {
+		struct hostent *hp = net_gethostbyname(host);
+		if (!hp || hp->h_addrtype != PF_INET || !hp->h_addr_list || !hp->h_addr_list[0])
+			return -1;
+		memcpy(&address, hp->h_addr_list[0], sizeof(address));
+	}
+	s = net_socket(PF_INET, SOCK_STREAM, 0);
+	if (s < 0)
+		return -2;
+	/* Tune send buffer and disable Nagle before connect(). Only raise SO_SNDLOWAT when SO_SNDBUF
+	 * also succeeded so we never starve a small default buffer. */
+	link_send = LINK_SEND;
+	sb = net_setsockopt(s, SOL_SOCKET, SO_SNDBUF, &buf, sizeof(buf));
+	if (sb < 0) {
+		buf = LINK_SNDBUF_LO;
+		sb = net_setsockopt(s, SOL_SOCKET, SO_SNDBUF, &buf, sizeof(buf));
+	}
+	net_setsockopt(s, IPPROTO_TCP, IOS_TCP_NODELAY, &one, sizeof(one));
+	if (sb == 0 && net_setsockopt(s, SOL_SOCKET, SO_SNDLOWAT, &lowat, sizeof(lowat)) == 0)
+		link_send = LINK_SEND_MAX;
+
+	flags = net_fcntl(s, F_GETFL, 0);
+	if (flags < 0 || net_fcntl(s, F_SETFL, flags | 4) < 0) {	/* (4: non-blocking for connect) */
+		net_close(s);
+		return -3;
+	}
+	memset(&sa, 0, sizeof(sa));
+	sa.sin_family = PF_INET;
+	sa.sin_len = sizeof(sa);
+	sa.sin_port = htons(port);
+	sa.sin_addr = address;
+	for (;;) {
+		if (ls_plat_cancelled()) {
+			net_close(s);
+			return -ECANCELED;
+		}
+		res = net_connect(s, (struct sockaddr *)&sa, sizeof(sa));
+		if (res >= 0 || res == -EISCONN)
+			break;
+		if ((res != -EINPROGRESS && res != -EALREADY) ||
+		    ticks_to_millisecs(diff_ticks(t, gettime())) > LINK_CONNECT_MS) {
+			net_close(s);
+			return -4;
+		}
+		usleep(20 * 1000);
+	}
+	/* Clear O_NONBLOCK once after connect() instead of calling net_fcntl on every send/recv chunk. */
+	net_fcntl(s, F_SETFL, flags & ~4);
+	return s;
+}
 
 static int link_ready(s32 s, u32 events)
 {
 	struct pollsd p;
-	s32 flags, n;
+	s32 n;
 	u32 waited;
 	for (waited = 0;; waited += LINK_SLICE_MS) {
 		if (ls_plat_cancelled())
@@ -77,9 +144,6 @@ static int link_ready(s32 s, u32 events)
 			break;
 		}
 	}
-	flags = net_fcntl(s, F_GETFL, 0);	/* (upd_plat_connect leaves it non-blocking: 4) */
-	if (flags >= 0 && (flags & 4))
-		net_fcntl(s, F_SETFL, flags & ~4);
 	return 0;
 }
 
@@ -88,7 +152,7 @@ int ls_plat_send(int sock, const uint8_t *buf, int len)
 	int res = link_ready(sock, POLLOUT);
 	if (res != 0)
 		return res;
-	return net_send(sock, buf, len > LINK_SEND ? LINK_SEND : len, 0);
+	return net_send(sock, buf, len > link_send ? link_send : len, 0);
 }
 
 int ls_plat_recv(int sock, uint8_t *buf, int len)
@@ -105,6 +169,7 @@ static s64 start_ticks;
 
 static char line1[64];
 static int cancelled;
+static s64 pad_polled;
 
 static void draw(const char *text, u32 color, const char *text2, const char *btn_a, const char *btn_b)
 {
@@ -120,11 +185,18 @@ static void draw(const char *text, u32 color, const char *text2, const char *btn
 
 int ls_plat_cancelled(void)
 {
+	s64 now;
 	if (Shutdown)
 		LoaderShutdown();
-	FPAD_Update();
-	if (FPAD_Cancel(0))
-		cancelled = 1;
+	if (cancelled)
+		return 1;
+	now = gettime();
+	if (!pad_polled || ticks_to_millisecs(diff_ticks(pad_polled, now)) >= PAD_POLL_MS) {
+		pad_polled = now;
+		FPAD_Update();
+		if (FPAD_Cancel(0))
+			cancelled = 1;
+	}
 	return cancelled;
 }
 
@@ -349,6 +421,7 @@ static int run(int changing)
 	if (!start_time || load_key(home, &text, &len) != 0)
 		return 0;	/* no key: off (and no clock: LuckyStats_Run has not been) */
 	cancelled = 0;
+	pad_polled = 0;
 	res = ls_config(text, len, &config);
 	memset(text, 0, len);
 	upd_plat_free(text);
